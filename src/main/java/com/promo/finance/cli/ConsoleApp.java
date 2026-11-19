@@ -3,13 +3,18 @@ package com.promo.finance.cli;
 import com.promo.finance.core.exception.AuthException;
 import com.promo.finance.core.exception.NotFoundException;
 import com.promo.finance.core.exception.ValidationException;
+import com.promo.finance.core.model.TransactionType;
+import com.promo.finance.core.model.Wallet;
+import com.promo.finance.core.repository.WalletRepository;
 import com.promo.finance.core.service.AuthService;
 import com.promo.finance.core.service.BudgetService;
 import com.promo.finance.core.service.StatisticsService;
 import com.promo.finance.core.service.TransferService;
 import com.promo.finance.core.service.WalletService;
+import com.promo.finance.infra.storage.CsvExporter;
 import com.promo.finance.infra.validation.InputValidator;
 
+import java.util.List;
 import java.util.Map;
 import java.util.Scanner;
 
@@ -19,22 +24,31 @@ public class ConsoleApp {
     private final BudgetService budgetService;
     private final StatisticsService stats;
     private final TransferService transfers;
+    private final WalletRepository wallets; // Добавлено для экспорта
 
     private String currentUser;
 
     public ConsoleApp(AuthService auth, WalletService ws, BudgetService bs,
-                      StatisticsService ss, TransferService ts) {
+                      StatisticsService ss, TransferService ts, WalletRepository wallets) {
         this.auth = auth;
         this.walletService = ws;
         this.budgetService = bs;
         this.stats = ss;
         this.transfers = ts;
+        this.wallets = wallets;
     }
 
     public void run(Scanner scanner) {
         printWelcome();
         while (true) {
             System.out.print(currentUser == null ? "> " : currentUser + "> ");
+
+            // Защита от вылета при закрытии потока ввода
+            if (!scanner.hasNextLine()) {
+                System.out.println("\nЗавершение работы (поток ввода прерван).");
+                break;
+            }
+
             String line = scanner.nextLine();
             if (line.isBlank()) continue;
             CommandParser.Parsed cmd = CommandParser.parse(line);
@@ -104,6 +118,27 @@ public class ConsoleApp {
                 transfers.transfer(currentUser, cmd.args.get(0),
                         InputValidator.parseAmount(cmd.args.get(1)), desc(cmd, 2));
                 System.out.println("OK Перевод выполнен");
+            }
+            case "sum" -> {
+                requireAuth();
+                TransactionType type = cmd.args.get(0).equalsIgnoreCase("INCOME")
+                        ? TransactionType.INCOME : TransactionType.EXPENSE;
+                List<String> cats = List.of(cmd.args.get(1).split(","));
+                Map<String, Double> result = stats.sumByCategories(currentUser, type, cats);
+                System.out.println("Суммы по выбранным категориям:");
+                result.forEach((k, v) -> System.out.printf("  %s: %.2f%n", k, v));
+            }
+            case "export" -> {
+                requireAuth();
+                String filename = cmd.args.get(0);
+                try {
+                    Wallet w = wallets.findByOwner(currentUser)
+                            .orElseThrow(() -> new NotFoundException("Кошелек не найден"));
+                    new CsvExporter().export(filename, w.getTransactions());
+                    System.out.println("OK Отчет сохранен в файл: " + filename);
+                } catch (Exception e) {
+                    System.out.println("! Ошибка экспорта: " + e.getMessage());
+                }
             }
             case "exit", "quit" -> {
                 if (currentUser != null) auth.logout(currentUser);
@@ -189,6 +224,8 @@ public class ConsoleApp {
                   categories                         показать категории
                   report                             отчёт
                   transfer <toLogin> <amount> [desc] перевод
+                  sum <INCOME|EXPENSE> <cat1,cat2>   подсчет по категориям (через запятую)
+                  export <filename.csv>              экспорт операций в CSV файл
                   exit | quit                        выход из приложения
                 """);
     }
