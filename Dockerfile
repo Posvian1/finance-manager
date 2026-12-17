@@ -15,4 +15,4 @@ WORKDIR /app
 # Копируем именно JAR с зависимостями
 COPY --from=builder /app/target/*-jar-with-dependencies.jar app.jar
 
-ENTRYPOINT ["java", "-jar", "app.jar"]
+ENTRYPOINT ["java", "-jar", "app.jar", "--http", "8080"]
