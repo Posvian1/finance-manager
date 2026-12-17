@@ -1,17 +1,55 @@
-name: Java CI/CD Pipeline
+name: Full CI/CD Pipeline
 
 on:
   push:
     branches: [ "main", "master" ]
   pull_request:
     branches: [ "main", "master" ]
+  workflow_dispatch:
 
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
-  build-and-test:
+  security:
+    name: Security (SAST, SCA, Secrets)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Secret scan (Gitleaks)
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: SCA scan (Trivy fs)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          format: table
+          exit-code: '0'
+
+      - name: Initialize CodeQL (SAST)
+        uses: github/codeql-action/init@v3
+        with:
+          languages: java
+
+      - name: Autobuild for CodeQL
+        uses: github/codeql-action/autobuild@v3
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@v3
+
+  test:
+    name: Build & Tests (unit + integration + E2E)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -24,38 +62,26 @@ jobs:
           distribution: 'temurin'
           cache: 'maven'
 
-      - name: Build and test with Maven
-        run: mvn -B verify
+      - name: Run Maven tests
+        run: mvn -B clean verify
 
-      - name: Upload artifact
+      - name: Upload test reports
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: finance-manager-app
-          path: target/*.jar
+          name: surefire-reports
+          path: target/surefire-reports/
 
-  deploy:
-    needs: build-and-test
+  build-and-push:
+    name: Build & Push Docker image
+    needs: [ security, test ]
     if: github.event_name == 'push'
-    runs-on: ubuntu-latest
-    steps:
-      - name: Download artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: finance-manager-app
-          path: ./deploy-app
-
-      - name: Simulate deploy
-        run: |
-          echo "Деплой артефакта..."
-          ls -la ./deploy-app
-          echo "Деплой успешно завершён"
-
-  docker-build-and-push:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: write  # Права для публикации в GHCR
-
+      packages: write
+    outputs:
+      image_tag: ${{ steps.meta.outputs.version }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -63,24 +89,24 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Log in to GitHub Container Registry
+      - name: Log in to GHCR
         uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Extract metadata (tags, labels) for Docker
+      - name: Extract metadata
         id: meta
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
-            type=ref,event=branch
-            type=sha,prefix={{branch}}-
+            type=raw,value=1.0.${{ github.run_number }}
+            type=sha,prefix=sha-
             type=raw,value=latest,enable={{is_default_branch}}
 
-      - name: Build and push Docker image
+      - name: Build and push
         uses: docker/build-push-action@v5
         with:
           context: .
@@ -90,3 +116,49 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  deploy:
+    name: Deploy via Ansible
+    needs: build-and-push
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Ansible & Docker collection
+        run: |
+          python3 -m pip install --upgrade ansible
+          ansible-galaxy collection install community.docker
+
+      - name: Prepare SSH key
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.SERVER_SSH_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+
+      - name: Run Ansible Playbook
+        run: |
+          ansible-playbook -i ansible/inventory.ini ansible/playbook.yml \
+            -e "ansible_host=${{ secrets.SERVER_HOST }}" \
+            -e "ansible_port=${{ secrets.SERVER_PORT }}" \
+            -e "ansible_user=${{ secrets.SERVER_USER }}" \
+            -e "ansible_ssh_private_key_file=$HOME/.ssh/deploy_key" \
+            -e "ansible_ssh_common_args='-o StrictHostKeyChecking=no'" \
+            -e "image_tag=1.0.${{ github.run_number }}"
+
+  verify:
+    name: Verify deployed app
+    needs: deploy
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check /health
+        run: curl -fsS "http://${{ secrets.APP_HOST }}:${{ secrets.APP_PORT }}/health"
+
+      - name: Check /report
+        run: |
+          curl -fsS "http://${{ secrets.APP_HOST }}:${{ secrets.APP_PORT }}/reset"
+          curl -fsS "http://${{ secrets.APP_HOST }}:${{ secrets.APP_PORT }}/income?category=salary&amount=100000"
+          curl -fsS "http://${{ secrets.APP_HOST }}:${{ secrets.APP_PORT }}/expense?category=food&amount=25000"
+          curl -fsS "http://${{ secrets.APP_HOST }}:${{ secrets.APP_PORT }}/report"

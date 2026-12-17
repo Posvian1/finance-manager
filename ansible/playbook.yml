@@ -1,0 +1,20 @@
+---
+- name: Deploy finance-manager container
+  hosts: app
+  gather_facts: false
+  tasks:
+    - name: Pull Docker image from GHCR
+      community.docker.docker_image:
+        name: "ghcr.io/posvian1/finance-manager:{{ image_tag }}"
+        source: pull
+        force_source: false
+
+    - name: Run finance-manager container
+      community.docker.docker_container:
+        name: finance-manager
+        image: "ghcr.io/posvian1/finance-manager:{{ image_tag }}"
+        state: started
+        restart_policy: unless-stopped
+        ports:
+          - "8080:8080"
+        recreate: false
